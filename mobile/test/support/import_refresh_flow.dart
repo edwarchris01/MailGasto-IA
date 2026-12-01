@@ -102,7 +102,7 @@ Future<void> verifyImportRefresh(WidgetTester tester) async {
     find.textContaining('El servicio de procesamiento no respondió.'),
     findsOneWidget,
   );
-  final reprocess = find.text('Reprocesar este mes');
+  final reprocess = find.text('Reprocesar mes anterior');
   await tester.ensureVisible(reprocess);
   await tester.tap(reprocess);
   await tester.pumpAndSettle();
@@ -252,7 +252,7 @@ class _Mailboxes extends MailboxRepository {
   }
 
   @override
-  Future<void> reprocessMonth(String id) async {
+  Future<void> reprocessPreviousMonth(String id) async {
     fixture.started = true;
   }
 }

@@ -200,11 +200,12 @@ export class Api {
 
   @Post('mailboxes/:id/reprocess')
   @HttpCode(202)
-  async reprocessMailbox(@Req() req: Request, @Param('id') id: string) {
+  async reprocessMailbox(@Req() req: Request, @Param('id') id: string, @Query('period') period: unknown) {
     const owner = await this.accounts.current(req);
     const mailbox = input(uuid, id);
+    const selectedPeriod = input(z.enum(['current', 'previous']).default('current'), period);
     await this.accounts.throttle('gmail-reprocess:' + mailbox + ':' + owner.id, 6, 3600);
-    return this.gmail.reprocessMonth(owner.id, mailbox);
+    return this.gmail.reprocessMonth(owner.id, mailbox, selectedPeriod);
   }
 
   @Patch('mailboxes/:id/openai')

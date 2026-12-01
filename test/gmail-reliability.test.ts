@@ -64,19 +64,24 @@ test('Gmail reconciles a bounded month, exposes failures and recovers without re
   let webhookStatus = 202;
   const posted: Record<string, unknown>[] = [];
   const rawById = new Map<string, string>();
+  const receivedById = new Map<string, DateTime>();
   const readIds: string[] = [];
+  let expectedFrom = now.startOf('month');
+  let expectedTo: DateTime | undefined;
   t.mock.method(globalThis, 'fetch', async (url: string | URL | Request, options?: RequestInit) => {
     const address = String(url);
     if (address === 'https://oauth2.googleapis.com/token') return Response.json({ access_token: 'synthetic-access', expires_in: 3600 });
     if (address.startsWith('https://gmail.googleapis.com/gmail/v1/users/me/messages?')) {
       const query = new URL(address).searchParams.get('q')!;
-      assert.match(query, new RegExp('after:' + (Math.floor(now.startOf('month').toMillis() / 1000) - 1)));
+      assert.match(query, new RegExp('after:' + (Math.floor(expectedFrom.toSeconds()) - 1) + ' '));
+      if (expectedTo) assert.match(query, new RegExp('before:' + Math.ceil(expectedTo.toSeconds()) + ' '));
       return Response.json({ messages: ids.map(id => ({ id })) });
     }
     if (address.startsWith('https://gmail.googleapis.com/gmail/v1/users/me/messages/')) {
       const id = new URL(address).pathname.split('/').at(-1)!;
       readIds.push(id);
-      return Response.json({ id, raw: rawById.get(id) ?? raw, internalDate: String(received.toMillis()), labelIds: ['INBOX'] });
+      return Response.json({ id, raw: rawById.get(id) ?? raw,
+        internalDate: String((receivedById.get(id) ?? received).toMillis()), labelIds: ['INBOX'] });
     }
     if (address === config.N8N_GMAIL_WEBHOOK_URL) {
       posted.push(JSON.parse(options!.body as string));
@@ -438,6 +443,62 @@ test('Gmail reconciles a bounded month, exposes failures and recovers without re
     assert.equal((await db.query('SELECT count(*)::int AS total FROM transactions')).rows[0].total, movementsBefore + 1);
     assert.equal(posted.length, postedBefore);
     await finishScan();
+  });
+
+  await t.test('reconciliation and manual recovery find bank movements across the month boundary', async s => {
+    const month = now.startOf('month');
+    const previousMonth = month.minus({ months: 1 });
+    const reviewTime = month.plus({ hours: 6 });
+    const linked = previousMonth.plus({ days: 7 });
+    s.mock.method(DateTime, 'now', () => reviewTime);
+    s.after(async () => {
+      expectedFrom = month;
+      expectedTo = undefined;
+      await db.query('UPDATE mailboxes SET linked_at=$2 WHERE id=$1', [mailbox.id, now.toJSDate()]);
+    });
+    await db.query("UPDATE mailboxes SET linked_at=$2,reconciliation_version=$3,reconciliation_due_at=now()+interval '1 day' WHERE id=$1",
+      [mailbox.id, linked.toJSDate(), gmailClassifierVersion]);
+
+    for (const [id, date] of [
+      ['previous-automatic', month.minus({ days: 3 })],
+      ['previous-manual', previousMonth.plus({ days: 2 })],
+      ['first-of-current', month],
+    ] as const) {
+      receivedById.set(id, date);
+      rawById.set(id, Buffer.from('From: <alertasynotificaciones@an.notificacionesbancolombia.com>\r\n' +
+        'Subject: Alertas y Notificaciones\r\nAuthentication-Results: mx.google.com; dmarc=pass header.from=notificacionesbancolombia.com\r\n' +
+        'Content-Type: text/plain; charset=UTF-8\r\n\r\n' +
+        `Bancolombia: Compraste $12.500 en TIENDA DEMO con tu T.Deb *1234, el ${date.toFormat('dd/MM/yyyy')} a las 00:00.`).toString('base64url'));
+    }
+    expectedFrom = linked;
+    expectedTo = reviewTime;
+    ids = ['previous-automatic'];
+    assert.equal(await gmail.reconcileOne(), true, 'An existing connection gets the new review window without waiting a day');
+    await assert.rejects(gmail.reprocessMonth(owner.id, mailbox.id, 'previous'), /revisión en curso/);
+    assert.equal(await gmail.scanReprocessPage(), true);
+    await dispatchDue();
+    assert.equal((await row('previous-automatic')).outcome, 'registered');
+    await finishScan();
+
+    expectedFrom = previousMonth;
+    expectedTo = month;
+    ids = ['previous-automatic', 'previous-manual', 'first-of-current'];
+    const run = await gmail.reprocessMonth(owner.id, mailbox.id, 'previous');
+    assert.deepEqual(await gmail.reprocessMonth(owner.id, mailbox.id, 'previous'), run);
+    await assert.rejects(gmail.reprocessMonth(owner.id, mailbox.id), /revisión en curso/);
+    assert.equal(await gmail.scanReprocessPage(), true);
+    await dispatchDue();
+    await dispatchDue();
+    await finishScan();
+    assert.equal((await row('previous-manual')).outcome, 'registered');
+    assert.equal((await row('first-of-current')).outcome, 'skipped');
+    assert.equal(readIds.filter(id => id === 'previous-automatic').length, 1);
+    const { rows: movements } = await db.query(
+      'SELECT t.transaction_date::text FROM transactions t JOIN notices n ON n.id=t.notice_id ' +
+      "WHERE n.message_id IN ('previous-automatic','previous-manual') ORDER BY t.transaction_date",
+    );
+    assert.deepEqual(movements.map(movement => movement.transaction_date),
+      [previousMonth.plus({ days: 2 }).toISODate(), month.minus({ days: 3 }).toISODate()]);
   });
 
   await t.test('a storage failure is diagnosable from mailbox status without exposing private values', async s => {

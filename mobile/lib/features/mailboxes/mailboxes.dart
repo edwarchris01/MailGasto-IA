@@ -58,11 +58,12 @@ class ReprocessStatus {
       summary = row['summary'] as Json? ?? const {},
       scanning = row['scanning'] as bool? ?? true,
       queued = row['queued'] as int? ?? 0,
-      retrying = row['retrying'] as int? ?? 0;
+      retrying = row['retrying'] as int? ?? 0,
+      automatic = row['automatic'] == true;
 
   final String? finishedAt, failure;
   final Json summary;
-  final bool scanning;
+  final bool scanning, automatic;
   final int queued, retrying;
 
   bool get running => finishedAt == null;
@@ -144,10 +145,17 @@ class MailboxRepository {
   Future<void> reconnectExisting() =>
       api.request('mailboxes/gmail/existing', method: 'POST');
 
-  Future<void> reprocessMonth(String id) => api.request(
-    'mailboxes/${Uri.encodeComponent(id)}/reprocess',
-    method: 'POST',
-  );
+  Future<void> reprocessMonth(String id) => _reprocess(id);
+
+  Future<void> reprocessPreviousMonth(String id) =>
+      _reprocess(id, query: const {'period': 'previous'});
+
+  Future<void> _reprocess(String id, {Map<String, Object>? query}) =>
+      api.request(
+        'mailboxes/${Uri.encodeComponent(id)}/reprocess',
+        method: 'POST',
+        query: query,
+      );
 
   Future<void> setOpenAi(String id, bool enabled) => api.request(
     'mailboxes/${Uri.encodeComponent(id)}/openai',
@@ -310,11 +318,21 @@ class _MailboxesScreenState extends ConsumerState<MailboxesScreen> {
     }
   }
 
-  Future<void> _reprocess(Mailbox mailbox) => _run(() async {
-    await ref.read(mailboxRepositoryProvider).reprocessMonth(mailbox.id);
+  Future<void> _reprocess(Mailbox mailbox, bool previous) => _run(() async {
+    final repository = ref.read(mailboxRepositoryProvider);
+    if (previous) {
+      await repository.reprocessPreviousMonth(mailbox.id);
+    } else {
+      await repository.reprocessMonth(mailbox.id);
+    }
     if (mounted) {
       ref.invalidate(mailboxesProvider);
-      showMessage(context, 'Revisión del mes iniciada.');
+      showMessage(
+        context,
+        previous
+            ? 'Revisión del mes anterior iniciada.'
+            : 'Revisión del mes iniciada.',
+      );
     }
   });
 
@@ -415,7 +433,7 @@ class _MailboxesScreenState extends ConsumerState<MailboxesScreen> {
                                 : () => _disconnect(mailbox),
                             onReprocess: _busy
                                 ? null
-                                : () => _reprocess(mailbox),
+                                : (previous) => _reprocess(mailbox, previous),
                             onToggleOpenAi: _busy
                                 ? null
                                 : () => _toggleOpenAi(mailbox),
@@ -479,7 +497,8 @@ class _MailboxCard extends StatelessWidget {
     required this.onToggleOpenAi,
   });
   final Mailbox mailbox;
-  final VoidCallback? onReconnect, onDisconnect, onReprocess, onToggleOpenAi;
+  final VoidCallback? onReconnect, onDisconnect, onToggleOpenAi;
+  final void Function(bool previous)? onReprocess;
 
   @override
   Widget build(BuildContext context) {
@@ -494,6 +513,7 @@ class _MailboxCard extends StatelessWidget {
         mailbox.state == 'reconnect' || mailbox.state == 'disconnected';
     final reprocess = mailbox.reprocess;
     final canReprocess = mailbox.source == 'oauth' && mailbox.state == 'active';
+    final startReprocess = reprocess?.running == true ? null : onReprocess;
     final reconnectButton = FilledButton.tonalIcon(
       onPressed: onReconnect,
       icon: const Icon(Icons.refresh_rounded),
@@ -569,9 +589,17 @@ class _MailboxCard extends StatelessWidget {
           if (canReprocess) ...[
             const SizedBox(height: 10),
             FilledButton.tonalIcon(
-              onPressed: reprocess?.running == true ? null : onReprocess,
+              onPressed: startReprocess == null
+                  ? null
+                  : () => startReprocess(false),
               icon: const Icon(Icons.history_rounded),
               label: const Text('Reprocesar este mes'),
+            ),
+            TextButton(
+              onPressed: startReprocess == null
+                  ? null
+                  : () => startReprocess(true),
+              child: const Text('Reprocesar mes anterior'),
             ),
           ],
           if (mailbox.openAiEnabled ||
@@ -604,7 +632,9 @@ class _ReprocessResult extends StatelessWidget {
     if (result.running) {
       return AppNotice(
         icon: Icons.sync_rounded,
-        title: 'Revisando correos del mes',
+        title: result.automatic
+            ? 'Revisando correos recientes'
+            : 'Revisando correos del mes',
         description: [
           '${result.reviewed} revisados · ${result.queued} en cola',
           if (result.scanning) 'Buscando correos en Gmail.',
@@ -619,12 +649,13 @@ class _ReprocessResult extends StatelessWidget {
         'No se pudieron leer todos los correos de Gmail. Puedes reintentar.',
       _ => null,
     };
+    final completedTitle = result.automatic
+        ? 'Revisión automática completada'
+        : 'Revisión del mes completada';
     return AppNotice(
       icon: failure == null ? Icons.fact_check_outlined : Icons.info_outline,
       tone: failure == null ? AppTone.info : AppTone.warning,
-      title: failure == null
-          ? 'Revisión del mes completada'
-          : 'Revisión incompleta',
+      title: failure == null ? completedTitle : 'Revisión incompleta',
       description: [
         ?failure,
         '${result.count('registered')} registrados · '

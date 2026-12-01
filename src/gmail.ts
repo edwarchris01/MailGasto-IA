@@ -17,6 +17,7 @@ const maxRawSize = 1_500_000;
 const maxReprocessAttempts = 5;
 // Bump when extraction rules change: unresolved notices receive one new review.
 export const gmailClassifierVersion = '2026-11-16.5';
+const gmailReconciliationVersion = gmailClassifierVersion + ':recent';
 const recoverableDeliveryErrors = ['webhook_timeout', 'webhook_unavailable', 'callback_timeout',
   'gmail_processing_failed', 'attempts_exhausted', 'extractor_unavailable', 'ollama_unavailable', 'invalid_model_output'];
 
@@ -115,7 +116,7 @@ export class Gmail {
     if (!changed.rowCount) throw new NotFoundException('Buzón de Gmail activo no encontrado.');
   }
 
-  async reprocessMonth(accountId: string, mailboxId: string) {
+  async reprocessMonth(accountId: string, mailboxId: string, period: 'current' | 'previous' = 'current') {
     this.requireOAuth();
     return this.db.transaction(async client => {
       const { rows: [mailbox] } = await client.query<Pick<Mailbox, 'source' | 'state'>>(
@@ -125,16 +126,22 @@ export class Gmail {
       if (mailbox.source !== 'oauth' || mailbox.state !== 'active') {
         throw new ConflictException('Vincula el buzón con Google para revisar correos anteriores.');
       }
-      const { rows: [running] } = await client.query<{ id: string }>(
-        'SELECT id FROM gmail_reprocess_runs WHERE mailbox_id=$1 AND finished_at IS NULL', [mailboxId],
-      );
-      if (running) return running;
       const now = DateTime.now().setZone(timezone);
-      const from = now.startOf('month');
+      const currentMonth = now.startOf('month');
+      const from = period === 'previous' ? currentMonth.minus({ months: 1 }) : currentMonth;
+      const to = period === 'previous' ? currentMonth : DateTime.max(now, from.plus({ milliseconds: 1 }));
+      const { rows: [running] } = await client.query<{ id: string; from_at: Date; to_at: Date }>(
+        'SELECT id,from_at,to_at FROM gmail_reprocess_runs WHERE mailbox_id=$1 AND finished_at IS NULL', [mailboxId],
+      );
+      if (running) {
+        const coversPeriod = running.from_at.getTime() <= from.toMillis() &&
+          (period === 'previous' ? running.to_at.getTime() >= to.toMillis() : running.to_at.getTime() > from.toMillis());
+        if (coversPeriod) return { id: running.id };
+        throw new ConflictException('Ya hay una revisión en curso. Espera a que termine para revisar otro periodo.');
+      }
       const { rows: [run] } = await client.query<{ id: string }>(
         'INSERT INTO gmail_reprocess_runs (mailbox_id,from_at,to_at,classifier_version) VALUES ($1,$2,$3,$4) RETURNING id',
-        [mailboxId, from.toJSDate(), now.toMillis() === from.toMillis() ? now.plus({ milliseconds: 1 }).toJSDate() : now.toJSDate(),
-          gmailClassifierVersion],
+        [mailboxId, from.toJSDate(), to.toJSDate(), gmailClassifierVersion],
       );
       return run!;
     });
@@ -143,22 +150,23 @@ export class Gmail {
   async reconcileOne() {
     if (!this.config.GOOGLE_CLIENT_ID || !this.config.GOOGLE_CLIENT_SECRET) return false;
     return this.db.transaction(async client => {
-      const { rows: [mailbox] } = await client.query<{ id: string }>(
-        "SELECT m.id FROM mailboxes m WHERE m.source='oauth' AND m.state='active' " +
+      const { rows: [mailbox] } = await client.query<{ id: string; linked_at: Date }>(
+        "SELECT m.id,m.linked_at FROM mailboxes m WHERE m.source='oauth' AND m.state='active' " +
         'AND (m.reconciliation_due_at<=now() OR m.reconciliation_version IS DISTINCT FROM $1) ' +
         'AND NOT EXISTS (SELECT 1 FROM gmail_reprocess_runs r WHERE r.mailbox_id=m.id AND r.finished_at IS NULL) ' +
-        'ORDER BY m.reconciliation_due_at FOR UPDATE OF m SKIP LOCKED LIMIT 1', [gmailClassifierVersion],
+        'ORDER BY m.reconciliation_due_at FOR UPDATE OF m SKIP LOCKED LIMIT 1', [gmailReconciliationVersion],
       );
       if (!mailbox) return false;
       const now = DateTime.now().setZone(timezone);
-      const from = now.startOf('month');
+      const linkedAt = DateTime.fromJSDate(mailbox.linked_at, { zone: timezone });
+      const from = DateTime.min(now.startOf('month'), DateTime.max(now.minus({ days: 30 }), linkedAt));
       await client.query(
         'INSERT INTO gmail_reprocess_runs (mailbox_id,from_at,to_at,automatic,classifier_version) VALUES ($1,$2,$3,true,$4)',
-        [mailbox.id, from.toJSDate(), now.toMillis() === from.toMillis() ? now.plus({ milliseconds: 1 }).toJSDate() : now.toJSDate(),
+        [mailbox.id, from.toJSDate(), DateTime.max(now, from.plus({ milliseconds: 1 })).toJSDate(),
           gmailClassifierVersion],
       );
       await client.query("UPDATE mailboxes SET reconciliation_due_at=now()+interval '1 day',reconciliation_version=$2 WHERE id=$1",
-        [mailbox.id, gmailClassifierVersion]);
+        [mailbox.id, gmailReconciliationVersion]);
       return true;
     });
   }
